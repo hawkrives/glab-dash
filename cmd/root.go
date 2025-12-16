@@ -6,27 +6,18 @@ package cmd
 import (
 	"context"
 	"fmt"
-	slog "log"
 	"os"
 	"runtime"
 	"runtime/debug"
-	"runtime/pprof"
-	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/fang"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/log"
-	zone "github.com/lrstanley/bubblezone"
-	"github.com/muesli/termenv"
 	"github.com/spf13/cobra"
 
-	"github.com/dlvhdr/gh-dash/v4/internal/config"
-	"github.com/dlvhdr/gh-dash/v4/internal/git"
-	"github.com/dlvhdr/gh-dash/v4/internal/tui"
-	"github.com/dlvhdr/gh-dash/v4/internal/tui/constants"
-	dctx "github.com/dlvhdr/gh-dash/v4/internal/tui/context"
-	"github.com/dlvhdr/gh-dash/v4/internal/tui/markdown"
+	"github.com/hawkrives/glab-dash/internal/config"
+	"github.com/hawkrives/glab-dash/internal/gitlab"
+	"github.com/hawkrives/glab-dash/internal/secrets"
 )
 
 var (
@@ -39,29 +30,29 @@ var (
 var (
 	cfgFlag string
 
-	logo = lipgloss.NewStyle().Foreground(dctx.LogoColor).MarginBottom(1).SetString(constants.Logo)
+	logo = ""
 
 	rootCmd = &cobra.Command{
-		Use: "gh dash",
-		Long: lipgloss.JoinVertical(lipgloss.Left, logo.Render(),
-			"A rich terminal UI for GitHub that doesn't break your flow.",
-			"Visit https://gh-dash.dev for the docs."),
-		Short:   "A rich terminal UI for GitHub that doesn't break your flow.",
+		Use: "glab-dash",
+		Long: lipgloss.JoinVertical(lipgloss.Left,
+			"A rich terminal UI for GitLab that doesn't break your flow.",
+			"Visit https://github.com/hawkrives/glab-dash for the docs."),
+		Short:   "A rich terminal UI for GitLab that doesn't break your flow.",
 		Version: "",
 		Example: `
 # Running without arguments will either:
 #   - Use the global configuration file
-#   - Use a local .gh-dash.yml file if in a git repo
-gh dash
+#   - Use a local .glab-dash.yml file if in a git repo
+glab-dash
 
 # Run with a specific configuration file
-gh dash --config /path/to/configuration/file.yml
+glab-dash --config /path/to/configuration/file.yml
 
 # Run with debug logging to debug.log
-gh dash --debug
+glab-dash --debug
 
 # Print version
-gh dash -v
+glab-dash -v
 	`,
 		Args: cobra.MaximumNArgs(1),
 	}
@@ -72,34 +63,6 @@ func Execute() {
 		fang.WithoutCompletions(), fang.WithoutManpage()); err != nil {
 		os.Exit(1)
 	}
-}
-
-func createModel(location config.Location, debug bool) (tui.Model, *os.File) {
-	var loggerFile *os.File
-
-	if debug {
-		var fileErr error
-		newConfigFile, fileErr := os.OpenFile("debug.log",
-			os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o666)
-		if fileErr == nil {
-			log.SetOutput(newConfigFile)
-			log.SetTimeFormat(time.Kitchen)
-			log.SetReportCaller(true)
-			log.SetLevel(log.DebugLevel)
-			log.Debug("Logging to debug.log")
-			if location.RepoPath != "" {
-				log.Debug("Running in repo", "repo", location.RepoPath)
-			}
-		} else {
-			loggerFile, _ = tea.LogToFile("debug.log", "debug")
-			slog.Print("Failed setting up logging", fileErr)
-		}
-	} else {
-		log.SetOutput(os.Stderr)
-		log.SetLevel(log.FatalLevel)
-	}
-
-	return tui.NewModel(location), loggerFile
 }
 
 func buildVersion(version, commit, date, builtBy string) string {
@@ -129,9 +92,9 @@ func init() {
 		"",
 		`use this configuration file
 (default lookup:
-  1. a .gh-dash.yml file if inside a git repo
-  2. $GH_DASH_CONFIG env var
-  3. $XDG_CONFIG_HOME/gh-dash/config.yml
+  1. a .glab-dash.yml file if inside a git repo
+  2. $GLAB_DASH_CONFIG env var
+  3. $XDG_CONFIG_HOME/glab-dash/config.yml
 )`,
 	)
 	err := rootCmd.MarkPersistentFlagFilename("config", "yaml", "yml")
@@ -140,7 +103,7 @@ func init() {
 	}
 
 	rootCmd.Version = buildVersion(Version, Commit, Date, BuiltBy)
-	rootCmd.SetVersionTemplate(`gh-dash {{printf "version %s\n" .Version}}`)
+	rootCmd.SetVersionTemplate(`glab-dash {{printf "version %s\n" .Version}}`)
 
 	rootCmd.Flags().Bool(
 		"debug",
@@ -158,59 +121,30 @@ func init() {
 		"help",
 		"h",
 		false,
-		"help for gh-dash",
+		"help for glab-dash",
 	)
 
 	rootCmd.Run = func(_ *cobra.Command, args []string) {
-		var repo string
-		repos := config.IsFeatureEnabled(config.FF_REPO_VIEW)
-		if repos && len(args) > 0 {
-			repo = args[0]
-		}
-
-		if repo == "" {
-			r, err := git.GetRepoInPwd()
-			if err == nil && r != nil {
-				repo = r.Path()
-			}
-		}
-		debug, err := rootCmd.Flags().GetBool("debug")
+		cfg, err := config.ParseConfig(config.Location{ConfigFlag: cfgFlag})
 		if err != nil {
-			log.Fatal("Cannot parse debug flag", err)
+			log.Fatal("Failed to parse config", "err", err)
 		}
 
-		zone.NewGlobal()
-
-		// see https://github.com/charmbracelet/lipgloss/issues/73
-		lipgloss.SetHasDarkBackground(termenv.HasDarkBackground())
-		markdown.InitializeMarkdownStyle(termenv.HasDarkBackground())
-
-		model, logger := createModel(config.Location{RepoPath: repo, ConfigFlag: cfgFlag}, debug)
-		if logger != nil {
-			defer logger.Close()
-		}
-
-		cpuprofile, err := rootCmd.Flags().GetString("cpuprofile")
+		secretRegistry := secrets.NewDefaultRegistry()
+		token, err := secretRegistry.Get(context.Background(), cfg.Auth.Secret)
 		if err != nil {
-			log.Fatal("Cannot parse cpuprofile flag", err)
-		}
-		if cpuprofile != "" {
-			f, err := os.Create(cpuprofile)
-			if err != nil {
-				log.Fatal(err)
-			}
-			_ = pprof.StartCPUProfile(f)
-			defer pprof.StopCPUProfile()
+			log.Fatal("Failed to get secret", "err", err)
 		}
 
-		p := tea.NewProgram(
-			model,
-			tea.WithAltScreen(),
-			tea.WithReportFocus(),
-			tea.WithMouseCellMotion(),
-		)
-		if _, err := p.Run(); err != nil {
-			log.Fatal("Failed starting the TUI", err)
+		client, err := gitlab.NewClient(gitlab.ClientConfig{
+			Instance: cfg.Instance,
+			Token:    token,
+		})
+		if err != nil {
+			log.Fatal("Failed to create GitLab client", "err", err)
 		}
+
+		_, username := client.CurrentUser()
+		fmt.Printf("Connected to GitLab as %s\n", username)
 	}
 }
